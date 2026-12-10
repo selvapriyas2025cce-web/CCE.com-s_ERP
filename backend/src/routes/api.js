@@ -1,20 +1,25 @@
 import { Router } from 'express';
+import { createHash, randomBytes } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import multer from 'multer';
+import rateLimit from 'express-rate-limit';
 import { Readable } from 'node:stream';
 import ExcelJS from 'exceljs';
 import {
-  Branch, Call, CallDisposition, CallRecording, Customer, Employee, FollowUp, Lead,
+  Branch, Call, CallDisposition, CallRecording, Customer, Employee, FollowUp, Lead, SetupState,
   Notification, Team, TelephonyConfig, User
 } from '../models/index.js';
 import { allowRoles, authenticate, branchScope } from '../middleware/auth.js';
-import { telephony } from '../services/telephony.js';
+import { createRecordingUrl } from '../services/recordingStorage.js';
+import { isMailConfigured, sendPasswordResetEmail } from '../services/mailer.js';
+import { endProviderCall, normalizeE164, providerReadiness, startProviderCall } from '../services/telephony.js';
 
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 const adminRoles = ['super_admin', 'branch_admin'];
 const managerRoles = ['super_admin', 'branch_admin', 'team_leader'];
+const passwordResetLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false });
 const send = (res, data, status = 200) => res.status(status).json({ success: true, data });
 const scopeFor = (user) => {
   if (user.role === 'super_admin') return {};
@@ -64,8 +69,45 @@ const notify = async (userId, type, message, data = {}) => {
   const notification = await Notification.create({ user: userId, type, message, data });
   emitUser(userId, 'notification', notification);
 };
-const populateLead = (query) => query.populate('customer', 'name phone email company').populate('assignedTo', 'name email extension');
+const populateLead = (query) => query.populate('customer', 'name phone email company').populate('assignedTo', 'name email extension').populate('branch', 'name');
 
+router.post('/auth/register', async (req, res, next) => {
+  try {
+    const name = String(req.body.name || '').trim();
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    if (!name || !email.includes('@') || password.length < 12) {
+      return res.status(400).json({ success: false, message: 'Enter your name, a valid email, and a password of at least 12 characters' });
+    }
+    if (await User.exists({})) return res.status(409).json({ success: false, message: 'Registration is closed. Ask your workspace administrator to create your account.' });
+
+    await SetupState.init();
+    try {
+      await SetupState.updateOne({ key: 'primary-admin' }, { $setOnInsert: { key: 'primary-admin', status: 'open' } }, { upsert: true });
+    } catch (error) {
+      if (error.code === 11000) return res.status(409).json({ success: false, message: 'Administrator registration is already in progress or complete' });
+      throw error;
+    }
+    const claim = await SetupState.findOneAndUpdate(
+      { key: 'primary-admin', status: 'open' },
+      { $set: { status: 'claimed' } },
+      { new: true }
+    );
+    if (!claim) return res.status(409).json({ success: false, message: 'Administrator registration is already in progress or complete' });
+
+    let user;
+    try {
+      user = await User.create({ name, email, password: await bcrypt.hash(password, 12), role: 'super_admin' });
+      await SetupState.updateOne({ key: 'primary-admin' }, { $set: { status: 'complete' } });
+    } catch (error) {
+      if (!await User.exists({})) await SetupState.updateOne({ key: 'primary-admin', status: 'claimed' }, { $set: { status: 'open' } });
+      throw error;
+    }
+    const token = jwt.sign({ sub: user._id }, process.env.JWT_SECRET, { expiresIn: '12h' });
+    const safeUser = user.toObject(); delete safeUser.password;
+    send(res, { token, user: safeUser }, 201);
+  } catch (error) { next(error); }
+});
 router.post('/auth/login', async (req, res, next) => {
   try {
     const { email, password } = req.body;
@@ -77,7 +119,59 @@ router.post('/auth/login', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 router.get('/auth/me', authenticate, (req, res) => send(res, { user: req.user }));
-router.post('/auth/forgot-password', (_req, res) => send(res, { message: 'If that account exists, password reset instructions will be sent.' }));
+router.post('/auth/forgot-password', passwordResetLimiter, async (req, res, next) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    if (email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ success: false, message: 'Enter a valid work email address' });
+    if (!isMailConfigured()) return res.status(503).json({ success: false, message: 'Password reset email is not configured. Contact your workspace administrator.' });
+    let resetBase;
+    try {
+      resetBase = new URL(process.env.CLIENT_URL || 'http://localhost:5173');
+    } catch {
+      return res.status(503).json({ success: false, message: 'Password reset frontend URL is not configured correctly' });
+    }
+    if (!['http:', 'https:'].includes(resetBase.protocol) || resetBase.username || resetBase.password || (process.env.NODE_ENV === 'production' && resetBase.protocol !== 'https:')) {
+      return res.status(503).json({ success: false, message: 'Password reset frontend URL must use HTTPS in production' });
+    }
+    const user = await User.findOne({ email, active: true });
+    if (user) {
+      const token = randomBytes(32).toString('hex');
+      user.passwordResetTokenHash = createHash('sha256').update(token).digest('hex');
+      user.passwordResetExpires = new Date(Date.now() + 30 * 60 * 1000);
+      await user.save();
+      const resetUrl = new URL('/reset-password', resetBase);
+      resetUrl.searchParams.set('token', token);
+      try {
+        await sendPasswordResetEmail(email, resetUrl.toString());
+      } catch (error) {
+        await User.updateOne({ _id: user._id }, { $unset: { passwordResetTokenHash: '', passwordResetExpires: '' } });
+        console.error('Password reset email delivery failed', { errorName: error.name });
+        return res.status(503).json({ success: false, message: 'Password reset email could not be delivered. Please try again later.' });
+      }
+    }
+    send(res, { message: 'If that account exists, password reset instructions will be sent.' }, 202);
+  } catch (error) { next(error); }
+});
+router.post('/auth/reset-password', passwordResetLimiter, async (req, res, next) => {
+  try {
+    const token = String(req.body.token || '');
+    const password = String(req.body.password || '');
+    if (!/^[a-f\d]{64}$/i.test(token) || password.length < 12 || Buffer.byteLength(password, 'utf8') > 72) {
+      return res.status(400).json({ success: false, message: 'Use a valid reset link and a password between 12 and 72 UTF-8 bytes' });
+    }
+    const passwordResetTokenHash = createHash('sha256').update(token).digest('hex');
+    const user = await User.findOneAndUpdate(
+      { passwordResetTokenHash, passwordResetExpires: { $gt: new Date() }, active: true },
+      {
+        $set: { password: await bcrypt.hash(password, 12) },
+        $unset: { passwordResetTokenHash: '', passwordResetExpires: '' }
+      },
+      { new: true, runValidators: true }
+    );
+    if (!user) return res.status(400).json({ success: false, message: 'This password reset link is invalid or has expired' });
+    send(res, { message: 'Password reset successfully. You can now sign in.' });
+  } catch (error) { next(error); }
+});
 
 router.get('/dashboard', authenticate, async (req, res, next) => {
   try {
@@ -161,11 +255,13 @@ router.post('/users', authenticate, allowRoles(...adminRoles), async (req, res, 
       do { ext = `1${String(Date.now()).slice(-5)}${Math.floor(Math.random() * 10)}`; } while (await User.exists({ extension: ext }));
     }
     if (role !== 'super_admin' && req.user.role === 'super_admin' && !branch) return res.status(400).json({ success: false, message: 'A branch is required for this user role' });
+    const userBranch = req.user.role === 'branch_admin' ? req.user.branch : branch;
+    if (role !== 'super_admin' && !await Branch.exists({ _id: userBranch })) return res.status(400).json({ success: false, message: 'Select an existing branch for this user' });
     if (team) {
-      const teamRecord = await Team.findOne({ _id: team, branch: req.user.role === 'branch_admin' ? req.user.branch : branch });
+      const teamRecord = await Team.findOne({ _id: team, branch: userBranch });
       if (!teamRecord) return res.status(400).json({ success: false, message: 'Team must belong to the selected branch' });
     }
-    const user = await User.create({ name, email, password: await bcrypt.hash(password, 12), role, branch: req.user.role === 'branch_admin' ? req.user.branch : branch, team, phone, extension: ext });
+    const user = await User.create({ name, email, password: await bcrypt.hash(password, 12), role, branch: userBranch, team, phone: phone ? normalizeE164(phone) : undefined, extension: ext });
     if (role === 'employee') await Employee.create({ user: user._id, branch: user.branch, team: user.team, extension: user.extension });
     if (role === 'team_leader' && team) await Team.updateOne({ _id: team, branch: user.branch }, { leader: user._id });
     const safeUser = user.toObject(); delete safeUser.password;
@@ -179,11 +275,22 @@ router.patch('/users/:id', authenticate, allowRoles(...adminRoles), async (req, 
       ? ['name', 'phone', 'active', 'team', 'branch', 'role', 'permissions']
       : ['name', 'phone', 'active', 'team'];
     const fields = Object.fromEntries(allowed.filter((key) => req.body[key] !== undefined).map((key) => [key, req.body[key]]));
-    if (fields.team) {
-      const teamRecord = await Team.findOne({ _id: fields.team, branch: fields.branch || req.user.branch });
+    const existing = await User.findOne(query);
+    if (!existing) return res.status(404).json({ success: false, message: 'User not found or outside your branch' });
+    const targetRole = fields.role || existing.role;
+    const targetBranch = fields.branch !== undefined ? fields.branch : existing.branch;
+    if (targetRole !== 'super_admin' && (!targetBranch || !await Branch.exists({ _id: targetBranch }))) {
+      return res.status(400).json({ success: false, message: 'Select an existing branch for this user' });
+    }
+    if (fields.team === '') fields.team = null;
+    if (!['employee', 'team_leader'].includes(targetRole) && existing.team && fields.team === undefined) fields.team = null;
+    if (fields.branch !== undefined && String(fields.branch) !== String(existing.branch) && fields.team === undefined) fields.team = null;
+    const targetTeam = fields.team !== undefined ? fields.team : existing.team;
+    if (targetTeam) {
+      if (!['employee', 'team_leader'].includes(targetRole)) return res.status(400).json({ success: false, message: 'Only employees and team leaders can be assigned to a team' });
+      const teamRecord = await Team.findOne({ _id: targetTeam, branch: targetBranch });
       if (!teamRecord) return res.status(400).json({ success: false, message: 'Team must belong to the employee branch' });
     }
-    if (fields.role === 'employee' && !fields.branch && !req.user.branch) return res.status(400).json({ success: false, message: 'Employees must belong to a branch' });
     const user = await User.findOneAndUpdate(query, fields, { new: true, runValidators: true }).select('-password');
     if (!user) return res.status(404).json({ success: false, message: 'User not found or outside your branch' });
     if (user.role === 'employee' && (fields.active !== undefined || fields.branch !== undefined || fields.team !== undefined)) {
@@ -301,8 +408,7 @@ router.get('/calls', authenticate, async (req, res, next) => {
 });
 router.post('/calls', authenticate, async (req, res, next) => {
   try {
-    const { phone, leadId, direction = 'outgoing' } = req.body;
-    if (!['incoming', 'outgoing'].includes(direction)) return res.status(400).json({ success: false, message: 'Invalid call direction' });
+    const { phone, leadId } = req.body;
     if (!req.user.active) return res.status(403).json({ success: false, message: 'Inactive users cannot place calls' });
     let lead, customer;
     if (leadId) {
@@ -313,18 +419,46 @@ router.post('/calls', authenticate, async (req, res, next) => {
     }
     const number = phone || customer?.phone;
     if (!number) return res.status(400).json({ success: false, message: 'Enter a phone number or select a lead' });
-    const branch = lead?.branch || customer?.branch || req.body.branch || req.user.branch;
+    if (!req.user.phone) return res.status(400).json({ success: false, message: 'Add your E.164-format phone number to your profile before placing calls' });
+    const destination = normalizeE164(number);
+    const agentNumber = normalizeE164(req.user.phone);
     const config = await TelephonyConfig.findOne({ singleton: 'central' });
-    const callerNumber = direction === 'outgoing' ? config?.outgoingNumber : undefined;
-    const call = await telephony.start({ direction, employee: req.user, branch, phone: number, lead: lead?._id, customer: customer?._id, callerNumber });
-    if (direction === 'incoming') {
-      await notify(req.user._id, 'incoming_call', `Incoming call from ${number}`, { callId: call._id });
-      emitUser(req.user._id, 'incoming_call', call);
-    } else emitUser(req.user._id, 'call:update', call);
+    const branch = lead?.branch || customer?.branch || (req.user.role === 'super_admin' ? req.body.branch : req.user.branch);
+    if (!branch || !await Branch.exists({ _id: branch, active: true })) {
+      return res.status(400).json({ success: false, message: 'Select an active branch for this call' });
+    }
+    if (req.user.role !== 'super_admin' && String(branch) !== String(req.user.branch)) {
+      return res.status(403).json({ success: false, message: 'Calls are limited to your assigned branch' });
+    }
+    if (!customer) customer = await Customer.findOne({ branch, phone: destination });
+    const call = await Call.create({
+      direction: 'outgoing',
+      status: 'initiated',
+      provider: config?.provider,
+      providerStatus: 'requesting',
+      from: config?.outgoingNumber,
+      to: destination,
+      employee: req.user._id,
+      branch,
+      lead: lead?._id,
+      customer: customer?._id,
+      startedAt: new Date(),
+      initiatedAt: new Date()
+    });
+    try {
+      await startProviderCall({ config, call, employee: { ...req.user.toObject(), phone: agentNumber }, phone: destination });
+    } catch (error) {
+      call.status = 'failed';
+      call.providerStatus = 'request_failed';
+      call.endedAt = new Date();
+      await call.save();
+      throw error;
+    }
+    emitUser(req.user._id, 'call:update', call);
     send(res, call, 201);
   } catch (error) { next(error); }
 });
-router.post('/calls/:id/answer', authenticate, async (req, res, next) => {
+router.post('/calls/:id/end', authenticate, async (req, res, next) => {
   try {
     const query = req.user.role === 'super_admin'
       ? { _id: req.params.id }
@@ -334,17 +468,10 @@ router.post('/calls/:id/answer', authenticate, async (req, res, next) => {
           ? { _id: req.params.id, branch: req.user.branch, employee: { $in: await User.find({ team: req.user.team }).distinct('_id') } }
           : { _id: req.params.id, branch: req.user.branch };
     const call = await Call.findOne(query); if (!call) return res.status(404).json({ success: false, message: 'Call not found' });
-    await telephony.answer(call); emitUser(call.employee, 'call:update', call); send(res, call);
-  } catch (error) { next(error); }
-});
-router.post('/calls/:id/end', authenticate, async (req, res, next) => {
-  try {
-    const query = req.user.role === 'super_admin' ? { _id: req.params.id } : { _id: req.params.id, employee: req.user._id };
-    const call = await Call.findOne(query); if (!call) return res.status(404).json({ success: false, message: 'Call not found' });
-    await telephony.end(call, req.body.status === 'missed' ? 'missed' : 'completed');
-    if (call.status === 'completed' && call.connectedAt) await CallRecording.updateOne({ call: call._id }, { $setOnInsert: { call: call._id, branch: call.branch, employee: call.employee, startedAt: call.connectedAt, durationSeconds: call.durationSeconds } }, { upsert: true });
-    await notify(call.employee, 'call_ended', 'Call ended. Please complete the call disposition.', { callId: call._id });
-    emitUser(call.employee, 'call:ended', call); send(res, call);
+    if (['completed', 'missed', 'failed', 'rejected'].includes(call.status)) return send(res, call);
+    await endProviderCall({ call });
+    res.setHeader('Retry-After', '2');
+    send(res, { ...call.toObject(), message: 'Hangup requested; final status will arrive from the provider webhook' }, 202);
   } catch (error) { next(error); }
 });
 router.post('/calls/:id/disposition', authenticate, async (req, res, next) => {
@@ -359,8 +486,36 @@ router.post('/calls/:id/disposition', authenticate, async (req, res, next) => {
     send(res, disposition, 201);
   } catch (error) { next(error); }
 });
-router.get('/recordings', authenticate, allowRoles(...adminRoles), async (req, res, next) => {
-  try { send(res, await CallRecording.find(req.user.role === 'super_admin' ? {} : { branch: req.user.branch }).sort({ createdAt: -1 }).populate('employee', 'name').populate('call', 'direction status durationSeconds')); } catch (error) { next(error); }
+router.get('/recordings', authenticate, async (req, res, next) => {
+  try {
+    const query = req.user.role === 'super_admin' ? {} : req.user.role === 'employee'
+      ? { employee: req.user._id }
+      : req.user.role === 'team_leader'
+        ? { branch: req.user.branch, employee: { $in: await User.find({ team: req.user.team }).distinct('_id') } }
+        : { branch: req.user.branch };
+    const recordings = await CallRecording.find(query)
+      .select('call branch employee provider providerRecordingId contentType startedAt durationSeconds status createdAt updatedAt')
+      .sort({ createdAt: -1 })
+      .populate('employee', 'name')
+      .populate('call', 'direction status durationSeconds');
+    send(res, recordings);
+  } catch (error) { next(error); }
+});
+router.get('/recordings/:id/url', authenticate, async (req, res, next) => {
+  try {
+    const query = req.user.role === 'super_admin' ? { _id: req.params.id } : req.user.role === 'employee'
+      ? { _id: req.params.id, employee: req.user._id }
+      : req.user.role === 'team_leader'
+        ? { _id: req.params.id, branch: req.user.branch, employee: { $in: await User.find({ team: req.user.team }).distinct('_id') } }
+        : { _id: req.params.id, branch: req.user.branch };
+    const recording = await CallRecording.findOne(query).select('+storageKey');
+    if (!recording) return res.status(404).json({ success: false, message: 'Recording not found or access denied' });
+    if (recording.status === 'failed') return res.status(410).json({ success: false, message: 'Recording upload failed and the audio is unavailable' });
+    if (recording.status !== 'ready') return res.status(409).json({ success: false, message: 'Recording is still processing' });
+    const download = req.query.download === 'true';
+    const url = await createRecordingUrl(recording, { download });
+    send(res, { url, expiresInSeconds: 300 });
+  } catch (error) { next(error); }
 });
 
 router.get('/follow-ups', authenticate, async (req, res, next) => {
@@ -398,17 +553,24 @@ router.patch('/notifications/:id/read', authenticate, async (req, res, next) => 
   try { const notification = await Notification.findOneAndUpdate({ _id: req.params.id, user: req.user._id }, { readAt: new Date() }, { new: true }); if (!notification) return res.status(404).json({ success: false, message: 'Notification not found' }); send(res, notification); } catch (error) { next(error); }
 });
 router.get('/telephony', authenticate, allowRoles('super_admin'), async (_req, res, next) => {
-  try { send(res, await TelephonyConfig.findOne().select('-apiKey -apiSecret')); } catch (error) { next(error); }
+  try {
+    const config = await TelephonyConfig.findOne({ singleton: 'central' });
+    send(res, { config, readiness: providerReadiness(config?.provider) });
+  } catch (error) { next(error); }
 });
 router.put('/telephony', authenticate, allowRoles('super_admin'), async (req, res, next) => {
   try {
-    const { provider = 'mock', incomingNumber, outgoingNumber, apiKey, apiSecret } = req.body;
-    if (!incomingNumber || !outgoingNumber || incomingNumber === outgoingNumber) return res.status(400).json({ success: false, message: 'Configure exactly two distinct central numbers: incoming and outgoing' });
-    const update = { provider, incomingNumber, outgoingNumber, recordingEnabled: true, updatedBy: req.user._id };
-    if (apiKey) update.apiKey = apiKey;
-    if (apiSecret) update.apiSecret = apiSecret;
-    const config = await TelephonyConfig.findOneAndUpdate({ singleton: 'central' }, update, { upsert: true, new: true, runValidators: true }).select('-apiKey -apiSecret');
-    send(res, config);
+    const { provider, incomingNumber, outgoingNumber } = req.body;
+    if (!['exotel', 'plivo'].includes(provider)) return res.status(400).json({ success: false, message: 'Choose Exotel or Plivo' });
+    const incoming = normalizeE164(incomingNumber);
+    const outgoing = normalizeE164(outgoingNumber);
+    if (incoming === outgoing) return res.status(400).json({ success: false, message: 'Incoming and outgoing numbers must be different' });
+    const config = await TelephonyConfig.findOneAndUpdate(
+      { singleton: 'central' },
+      { provider, incomingNumber: incoming, outgoingNumber: outgoing, recordingEnabled: true, updatedBy: req.user._id },
+      { upsert: true, new: true, runValidators: true }
+    );
+    send(res, { config, readiness: providerReadiness(provider) });
   } catch (error) { next(error); }
 });
 router.get('/reports', authenticate, async (req, res, next) => {
@@ -456,7 +618,8 @@ router.get('/profile', authenticate, (req, res) => send(res, req.user));
 router.patch('/profile', authenticate, async (req, res, next) => {
   try {
     const fields = {};
-    for (const key of ['name', 'phone']) if (req.body[key] !== undefined) fields[key] = req.body[key];
+    if (req.body.name !== undefined) fields.name = req.body.name;
+    if (req.body.phone !== undefined) fields.phone = req.body.phone ? normalizeE164(req.body.phone) : '';
     const user = await User.findByIdAndUpdate(req.user._id, fields, { new: true }).select('-password');
     send(res, user);
   } catch (error) { next(error); }

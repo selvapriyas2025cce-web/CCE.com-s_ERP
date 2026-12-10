@@ -13,7 +13,14 @@ const userSchema = new Schema({
   extension: { type: String, unique: true, sparse: true },
   phone: String,
   active: { type: Boolean, default: true },
-  permissions: [{ type: String }]
+  permissions: [{ type: String }],
+  passwordResetTokenHash: { type: String, select: false },
+  passwordResetExpires: { type: Date, select: false }
+}, { timestamps: true });
+
+const setupStateSchema = new Schema({
+  key: { type: String, required: true, unique: true },
+  status: { type: String, enum: ['open', 'claimed', 'complete'], default: 'open' }
 }, { timestamps: true });
 
 const employeeSchema = new Schema({
@@ -56,7 +63,12 @@ const leadSchema = new Schema({
 }, { timestamps: true });
 const callSchema = new Schema({
   direction: { type: String, enum: ['incoming', 'outgoing'], required: true },
-  status: { type: String, enum: ['ringing', 'connected', 'answered', 'missed', 'failed', 'completed', 'rejected'], default: 'ringing' },
+  status: { type: String, enum: ['initiated', 'ringing', 'connected', 'answered', 'missed', 'failed', 'completed', 'rejected', 'busy'], default: 'initiated' },
+  provider: { type: String, enum: ['exotel', 'plivo', 'mock'] },
+  providerCallId: String,
+  providerRequestId: String,
+  providerLegIds: [{ type: String }],
+  providerStatus: String,
   from: String,
   to: String,
   employee: ref('User'),
@@ -64,10 +76,15 @@ const callSchema = new Schema({
   lead: ref('Lead'),
   customer: ref('Customer'),
   startedAt: Date,
+  initiatedAt: Date,
   connectedAt: Date,
   endedAt: Date,
   durationSeconds: { type: Number, default: 0 }
 }, { timestamps: true });
+callSchema.index({ provider: 1, providerCallId: 1 }, {
+  unique: true,
+  partialFilterExpression: { providerCallId: { $type: 'string' } }
+});
 const dispositionSchema = new Schema({
   call: { ...ref('Call'), required: true, unique: true },
   employee: ref('User'),
@@ -99,8 +116,6 @@ const telephonyConfigSchema = new Schema({
   provider: { type: String, enum: ['mock', 'exotel', 'plivo'], default: 'mock' },
   incomingNumber: { type: String, required: true },
   outgoingNumber: { type: String, required: true },
-  apiKey: { type: String, select: false },
-  apiSecret: { type: String, select: false },
   recordingEnabled: { type: Boolean, default: true },
   updatedBy: ref('User')
 }, { timestamps: true });
@@ -108,12 +123,22 @@ const recordingSchema = new Schema({
   call: { ...ref('Call'), required: true, unique: true },
   branch: ref('Branch'),
   employee: ref('User'),
+  provider: { type: String, enum: ['exotel', 'plivo'] },
+  providerRecordingId: String,
+  providerRecordingUrl: { type: String, select: false },
+  recordingUrl: { type: String, select: false },
+  storageKey: { type: String, select: false },
+  contentType: String,
   startedAt: Date,
   durationSeconds: Number,
-  storageRef: { type: String, default: 'mock-recording' }
+  status: { type: String, enum: ['pending', 'uploading', 'ready', 'failed'], default: 'pending' },
+  attempts: { type: Number, default: 0 },
+  processingStartedAt: Date,
+  lastError: { type: String, select: false }
 }, { timestamps: true });
 
 export const User = model('User', userSchema);
+export const SetupState = model('SetupState', setupStateSchema);
 export const Employee = model('Employee', employeeSchema);
 export const Branch = model('Branch', branchSchema);
 export const Team = model('Team', teamSchema);
